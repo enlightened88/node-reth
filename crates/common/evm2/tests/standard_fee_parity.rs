@@ -96,8 +96,9 @@ fn eip1559_envelope() -> BaseTxEnvelope {
     BaseTxEnvelope::standard(tx, enveloped())
 }
 
-/// Builds an evm2 instance at `upgrade` with `SENDER` funded to `balance`.
-fn build_evm2(upgrade: BaseUpgrade, balance: U256) -> Evm<'static, BaseEvmTypes> {
+/// Builds an evm2 instance at `upgrade` with `SENDER` funded to `balance`, charging fees unless
+/// `fee_charge` is `false` (as `eth_call` / `eth_estimateGas` run).
+fn build_evm2(upgrade: BaseUpgrade, balance: U256, fee_charge: bool) -> Evm<'static, BaseEvmTypes> {
     let mut db = InMemoryDB::default();
     db.insert_account_info(&SENDER, evm2::AccountInfo { balance, nonce: 0, ..Default::default() });
     let spec = BaseSpecId::new(upgrade);
@@ -107,12 +108,27 @@ fn build_evm2(upgrade: BaseUpgrade, balance: U256) -> Evm<'static, BaseEvmTypes>
         ext: l1_fee_params(),
         ..Default::default()
     };
-    Evm::new(spec, block, BaseEvmTypes::tx_registry(spec), db, Precompiles::base(spec.into()))
+    let registry = BaseEvmTypes::tx_registry(spec);
+    let precompiles = Precompiles::base(spec.into());
+    if fee_charge {
+        return Evm::new(spec, block, registry, db, precompiles);
+    }
+    let mut version = evm2::Version::new(spec.into());
+    version.chain_id = CHAIN_ID;
+    version.features.remove(evm2::EvmFeatures::FEE_CHARGE);
+    Evm::new_with_execution_config(
+        evm2::ExecutionConfig::for_spec_and_version(spec, version),
+        spec,
+        block,
+        registry,
+        db,
+        precompiles,
+    )
 }
 
 /// Runs the EIP-1559 transfer through evm2 at `upgrade` and captures the fee outcome.
-fn run_evm2(upgrade: BaseUpgrade) -> Outcome {
-    let mut evm = build_evm2(upgrade, U256::from(10u128.pow(18)));
+fn run_evm2(upgrade: BaseUpgrade, fee_charge: bool) -> Outcome {
+    let mut evm = build_evm2(upgrade, U256::from(10u128.pow(18)), fee_charge);
     let envelope = eip1559_envelope();
     let result = evm.transact(&Recovered::new_unchecked(envelope, SENDER)).unwrap().commit();
 
@@ -133,7 +149,7 @@ fn run_evm2(upgrade: BaseUpgrade) -> Outcome {
 }
 
 /// Runs the same transfer through the revm reference at `upgrade`.
-fn run_revm(upgrade: BaseUpgrade) -> Outcome {
+fn run_revm(upgrade: BaseUpgrade, fee_charge: bool) -> Outcome {
     let mut db = RevmDb::default();
     db.insert_account_info(
         SENDER,
@@ -151,7 +167,11 @@ fn run_revm(upgrade: BaseUpgrade) -> Outcome {
             ..Default::default()
         })
         .with_block(RevmBlockEnv { basefee: BASEFEE, beneficiary: COINBASE, ..Default::default() })
-        .with_cfg(CfgEnv::new_with_spec(RevmBaseSpecId::new(upgrade)));
+        .with_cfg({
+            let mut cfg = CfgEnv::new_with_spec(RevmBaseSpecId::new(upgrade));
+            cfg.disable_fee_charge = !fee_charge;
+            cfg
+        });
     let mut evm = ctx.build_base();
 
     let tx = BaseTransaction::builder()
@@ -186,9 +206,20 @@ fn run_revm(upgrade: BaseUpgrade) -> Outcome {
 #[test]
 fn standard_transaction_fee_distribution_matches_revm() {
     for upgrade in FORKS {
-        let evm2 = run_evm2(upgrade);
-        let revm = run_revm(upgrade);
+        let evm2 = run_evm2(upgrade, true);
+        let revm = run_revm(upgrade, true);
         assert_eq!(evm2, revm, "standard-tx fee distribution diverged at {upgrade:?}");
+    }
+}
+
+/// With fee charging disabled (`eth_call`, `eth_estimateGas`), neither engine debits the caller
+/// nor credits the coinbase or any fee vault.
+#[test]
+fn fee_charge_disabled_distribution_matches_revm() {
+    for upgrade in FORKS {
+        let evm2 = run_evm2(upgrade, false);
+        let revm = run_revm(upgrade, false);
+        assert_eq!(evm2, revm, "fee-charge-disabled distribution diverged at {upgrade:?}");
     }
 }
 
@@ -201,7 +232,7 @@ fn underfunded_caller_is_rejected_not_wrapped() {
     // Exactly the max gas cost (gas_limit * max_fee), with zero value: enough to clear the
     // framework's sender validation, but nothing left for the L1 or operator fee charged on top.
     let balance = U256::from(GAS_LIMIT) * U256::from(MAX_FEE);
-    let mut evm = build_evm2(BaseUpgrade::Isthmus, balance);
+    let mut evm = build_evm2(BaseUpgrade::Isthmus, balance, true);
 
     let rejected = evm.transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER)).is_err();
     assert!(rejected, "underfunded caller must be rejected, not charged");

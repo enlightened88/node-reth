@@ -145,6 +145,15 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
         // Default settlement refunds the caller's unused gas and pays the coinbase the priority
         // fee. The base fee is credited to its vault below (the OP-stack does not burn it).
         let mut result = default_settle_gas(host, gas)?;
+        result.ext.l1_fee = l1_fee;
+
+        // Fee-charge-disabled execution (`eth_call`, `eth_estimateGas`) debited nothing upfront,
+        // so there is no operator fee to refund and no fee to credit to the vaults. Matches the
+        // revm reference and `default_settle_gas`, which skip the caller refund and coinbase.
+        if !host.feature(EvmFeatures::FEE_CHARGE) {
+            return Ok(result);
+        }
+
         let gas_used = result.tx_gas_used();
 
         // Refund the operator fee down from the amount charged (on the gas limit) to the gas
@@ -162,7 +171,6 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
         )?;
         Self::credit(host, Predeploys::OPERATOR_FEE_VAULT, operator_fee_used)?;
 
-        result.ext.l1_fee = l1_fee;
         Ok(result)
     }
 }

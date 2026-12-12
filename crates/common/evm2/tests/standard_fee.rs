@@ -204,3 +204,59 @@ fn underfunded_caller_is_rejected_not_wrapped() {
         "a rejected tx must leave the caller balance untouched",
     );
 }
+
+/// Fee-charge-disabled execution (`eth_call`, `eth_estimateGas`, unvalidated `eth_simulateV1`)
+/// debits nothing upfront, so settlement must credit nothing either: no operator-fee refund to the
+/// caller and no L1, base, or operator fee to the vaults. Mirrors the revm reference, which skips
+/// both when `disable_fee_charge` is set.
+#[test]
+fn fee_charge_disabled_execution_credits_no_fee_or_refund() {
+    for upgrade in FORKS {
+        let initial = U256::from(10u128.pow(18));
+        let spec = BaseSpecId::new(upgrade);
+        let mut version = evm2::Version::new(spec.into());
+        version.chain_id = CHAIN_ID;
+        version.features.remove(evm2::EvmFeatures::FEE_CHARGE);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &SENDER,
+            evm2::AccountInfo { balance: initial, nonce: 0, ..Default::default() },
+        );
+        let block = BlockEnv::<BaseEvmTypes> {
+            beneficiary: COINBASE,
+            basefee: U256::from(BASEFEE),
+            ext: l1_fee_params(),
+            ..Default::default()
+        };
+        let mut evm = Evm::new_with_execution_config(
+            evm2::ExecutionConfig::for_spec_and_version(spec, version),
+            spec,
+            block,
+            BaseEvmTypes::tx_registry(spec),
+            db,
+            Precompiles::base(spec.into()),
+        );
+
+        let result =
+            evm.transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER)).unwrap().commit();
+        assert!(result.status, "simulated tx succeeds at {upgrade:?}");
+
+        assert_eq!(balance(&mut evm, SENDER), initial, "caller balance untouched @ {upgrade:?}");
+        assert_eq!(balance(&mut evm, COINBASE), U256::ZERO, "coinbase @ {upgrade:?}");
+        assert_eq!(
+            balance(&mut evm, Predeploys::L1_FEE_VAULT),
+            U256::ZERO,
+            "L1 vault @ {upgrade:?}"
+        );
+        assert_eq!(
+            balance(&mut evm, Predeploys::BASE_FEE_VAULT),
+            U256::ZERO,
+            "base fee vault @ {upgrade:?}",
+        );
+        assert_eq!(
+            balance(&mut evm, Predeploys::OPERATOR_FEE_VAULT),
+            U256::ZERO,
+            "operator fee vault @ {upgrade:?}",
+        );
+    }
+}
